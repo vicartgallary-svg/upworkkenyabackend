@@ -1,224 +1,277 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Admin — Upwork Kenya</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet">
-<style>
-  :root{--bg:#0b1220;--surface:#111a2e;--surface2:#16233d;--text:#e6edf7;--muted:#8fa2bd;--border:#1f2c47;--primary:#14a800;--grad:linear-gradient(135deg,#14a800,#0ea5a0);--danger:#ef4444;--amber:#f59e0b;--radius:16px}
-  *{margin:0;padding:0;box-sizing:border-box}
-  body{font-family:'Inter',system-ui,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
-  button{font-family:inherit;cursor:pointer}
-  input,select{padding:11px 14px;border:1.5px solid var(--border);border-radius:11px;background:var(--surface2);color:var(--text);width:100%;font-size:14px}
-  input:focus,select:focus{outline:none;border-color:var(--primary)}
-  label{font-size:12px;font-weight:600;color:var(--muted);display:block;margin:12px 0 5px;text-transform:uppercase;letter-spacing:.4px}
-
-  /* login gate */
-  #gate{min-height:100vh;display:grid;place-items:center;background:radial-gradient(700px 400px at 50% -60px,rgba(20,168,0,.18),transparent)}
-  #gateCard{background:var(--surface);border:1px solid var(--border);border-radius:22px;padding:36px;width:min(92vw,400px);text-align:center;animation:pop .5s cubic-bezier(.2,1.3,.3,1);box-shadow:0 30px 80px rgba(0,0,0,.5)}
-  @keyframes pop{from{transform:scale(.85);opacity:0}to{transform:scale(1);opacity:1}}
-  @keyframes fadeUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
-  #gateCard h1{font-size:22px;margin:12px 0 4px}
-  .lock{font-size:44px;animation:float 3s ease-in-out infinite}
-  @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
-  .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:none;border-radius:11px;padding:12px 20px;font-size:14px;font-weight:700;transition:transform .15s,box-shadow .2s}
-  .btn:hover{transform:translateY(-2px)}
-  .btn-primary{background:var(--grad);color:#fff;box-shadow:0 8px 22px rgba(20,168,0,.35)}
-  .btn-ghost{background:var(--surface2);color:var(--text);border:1px solid var(--border)}
-  .btn-danger{background:var(--danger);color:#fff}
-  .btn-sm{padding:7px 12px;font-size:12.5px;border-radius:9px}
-  .err-msg{color:#fca5a5;font-size:13px;margin-top:12px;display:none}
-
-  /* shell */
-  #shell{display:none;min-height:100vh}
-  .topbar{display:flex;align-items:center;gap:14px;padding:14px 24px;background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10}
-  .brand{font-weight:900;font-size:19px}
-  .brand span{color:var(--primary)}
-  .layout{display:grid;grid-template-columns:230px 1fr;min-height:calc(100vh - 62px)}
-  .sidebar{border-right:1px solid var(--border);padding:20px 12px;background:var(--surface)}
-  .nav-item{display:flex;align-items:center;gap:11px;padding:11px 13px;border-radius:11px;color:var(--muted);font-weight:600;font-size:14px;cursor:pointer;margin-bottom:4px;border:none;background:none;width:100%;text-align:left;transition:all .15s}
-  .nav-item:hover{background:var(--surface2);color:var(--text)}
-  .nav-item.active{background:rgba(20,168,0,.14);color:#4ade80}
-  .main{padding:26px;animation:fadeUp .3s both;overflow-x:auto}
-  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px}
-  .grid{display:grid;gap:16px}
-  .grid-4{grid-template-columns:repeat(4,1fr)}
-  .grid-3{grid-template-columns:repeat(3,1fr)}
-  .stat .num{font-size:28px;font-weight:900}
-  .stat .lbl{color:var(--muted);font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px}
-  .stat{border-left:4px solid var(--primary)}
-  .stat.warn{border-left-color:var(--amber)}
-  .stat.bad{border-left-color:var(--danger)}
-  table{width:100%;border-collapse:collapse;font-size:13.5px}
-  th{text-align:left;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;padding:9px 10px;border-bottom:1px solid var(--border)}
-  td{padding:10px;border-bottom:1px solid var(--border)}
-  tr:hover td{background:var(--surface2)}
-  .pill{display:inline-block;padding:3px 11px;border-radius:99px;font-size:11.5px;font-weight:700}
-  .p-green{background:#12331f;color:#86efac}
-  .p-amber{background:#3a2c10;color:#fcd34d}
-  .p-red{background:#3f1d1d;color:#fca5a5}
-  .p-blue{background:#16294d;color:#93c5fd}
-  #toast{position:fixed;bottom:22px;right:22px;background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--primary);padding:14px 18px;border-radius:12px;font-size:14px;font-weight:600;display:none;z-index:50;box-shadow:0 14px 40px rgba(0,0,0,.5)}
-  .h1{font-size:24px;font-weight:900;margin-bottom:16px;letter-spacing:-.5px}
-  @media(max-width:900px){.layout{grid-template-columns:1fr}.sidebar{display:flex;overflow-x:auto;border-right:none;border-bottom:1px solid var(--border)}.grid-4,.grid-3{grid-template-columns:1fr 1fr}.nav-item{white-space:nowrap}}
-</style>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow" />
+<title>CampusConnect · Admin Panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+<link rel="stylesheet" href="style.css" />
+<script src="secure.js"></script>
 </head>
 <body>
 
-<!-- login gate -->
-<div id="gate">
-  <div id="gateCard">
-    <div class="lock">🛡️</div>
-    <h1>Upwork<span style="color:var(--primary)">Kenya</span> Admin</h1>
-    <p style="color:var(--muted);font-size:13.5px;margin-bottom:16px">Restricted area — authorised staff only.</p>
-    <form id="gateForm">
-      <input type="password" id="gatePw" placeholder="Admin password" autocomplete="current-password">
-      <button class="btn btn-primary" style="width:100%;margin-top:14px" type="submit">Unlock dashboard →</button>
-      <div class="err-msg" id="gateErr">Incorrect password.</div>
-    </form>
+<!-- ============ LOGIN SCREEN ============ -->
+<div id="loginScreen" class="login-screen">
+  <div class="login-bg">
+    <div class="orb orb1"></div>
+    <div class="orb orb2"></div>
+    <div class="orb orb3"></div>
+    <div class="grid-lines"></div>
   </div>
-</div>
-
-<!-- shell -->
-<div id="shell">
-  <div class="topbar">
-    <div class="brand">Upwork<span>Kenya</span> <span style="font-size:11px;background:var(--grad);padding:3px 10px;border-radius:99px;color:#fff;vertical-align:middle">ADMIN</span></div>
-    <div style="flex:1"></div>
-    <button class="btn btn-ghost btn-sm" onclick="loadAll()">↻ Refresh</button>
-    <button class="btn btn-danger btn-sm" onclick="logout()">Lock</button>
-  </div>
-  <div class="layout">
-    <aside class="sidebar">
-      <button class="nav-item active" data-v="overview">📊 Overview</button>
-      <button class="nav-item" data-v="users">👥 Users</button>
-      <button class="nav-item" data-v="withdrawals">💸 Withdrawals</button>
-      <button class="nav-item" data-v="assignments">⚡ Task Submissions</button>
-    </aside>
-    <main class="main" id="main"></main>
-  </div>
-</div>
-
-<div id="toast"></div>
-
-<script>
-'use strict';
-let KEY = sessionStorage.getItem('uk_admin_key') || '';
-const $ = id => document.getElementById(id);
-function toast(m){ const t=$('toast'); t.textContent=m; t.style.display='block'; setTimeout(()=>t.style.display='none',3000); }
-function money(n){ return 'KES ' + Number(n||0).toLocaleString('en-KE'); }
-function esc(s){ return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function ago(ts){ const m=Math.floor((Date.now()-ts)/60000); if(m<1)return'now'; if(m<60)return m+'m'; const h=Math.floor(m/60); if(h<24)return h+'h'; return Math.floor(h/24)+'d'; }
-
-async function api(p, opts={}){
-  const r = await fetch(p, { ...opts, headers: { 'Content-Type':'application/json', 'x-admin-key': KEY }});
-  const d = await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(d.error||'Request failed');
-  return d;
-}
-
-$('gateForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  KEY = $('gatePw').value;
-  try {
-    await api('/api/admin/stats');
-    sessionStorage.setItem('uk_admin_key', KEY);
-    enter();
-  } catch { $('gateErr').style.display='block'; KEY=''; }
-});
-
-function enter(){ $('gate').style.display='none'; $('shell').style.display='block'; loadAll(); }
-function logout(){ sessionStorage.removeItem('uk_admin_key'); location.reload(); }
-if (KEY) { api('/api/admin/stats').then(enter).catch(()=>{ KEY=''; }); }
-
-document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => {
-  document.querySelectorAll('.nav-item').forEach(x=>x.classList.remove('active'));
-  b.classList.add('active'); loadView(b.dataset.v);
-});
-function loadAll(){ loadView(document.querySelector('.nav-item.active').dataset.v); }
-function loadView(v){ ({overview:viewOverview,users:viewUsers,withdrawals:viewWd,assignments:viewAsg})[v](); }
-
-async function viewOverview(){
-  const s = await api('/api/admin/stats');
-  $('main').innerHTML = `
-    <div class="h1">Platform overview</div>
-    <div class="grid grid-4">
-      <div class="card stat"><div class="num">${s.users}</div><div class="lbl">Total users</div></div>
-      <div class="card stat"><div class="num">${s.testsPassed}</div><div class="lbl">Passed typing test</div></div>
-      <div class="card stat"><div class="num">${s.verified}</div><div class="lbl">Verified ✓</div></div>
-      <div class="card stat"><div class="num">${s.gigs}</div><div class="lbl">Active gigs</div></div>
-      <div class="card stat"><div class="num">${s.assignments}</div><div class="lbl">Task submissions</div></div>
-      <div class="card stat"><div class="num">${s.orders}</div><div class="lbl">Orders</div></div>
-      <div class="card stat warn"><div class="num">${s.pendingWithdrawals}</div><div class="lbl">Pending withdrawals</div></div>
-      <div class="card stat bad"><div class="num">${money(s.feesCollected)}</div><div class="lbl">Platform fees collected</div></div>
+  <div class="login-card">
+    <div class="login-logo">
+      <div class="logo-icon"><i class="fa-solid fa-shield-halved"></i></div>
+      <h1>Campus<span>Connect</span></h1>
+      <p>Admin Control Center</p>
     </div>
-    <div class="card" style="margin-top:16px">
-      <h3 style="margin-bottom:6px">Total paid to freelancers: <span style="color:var(--primary)">${money(s.totalPaidOut)}</span></h3>
-      <p style="color:var(--muted);font-size:13px">Platform revenue comes only from the 10% service fee on completed work.</p>
-    </div>`;
-}
+    <form id="loginForm" onsubmit="doLogin(event)">
+      <label class="input-wrap">
+        <i class="fa-solid fa-key"></i>
+        <input type="password" id="pwd" required placeholder="Enter admin password" autocomplete="current-password" />
+        <span class="input-line"></span>
+      </label>
+      <div class="err" id="loginErr"></div>
+      <button type="submit" class="btn-primary" id="loginBtn">
+        <span class="btn-text">Access Dashboard</span>
+        <i class="fa-solid fa-arrow-right"></i>
+      </button>
+    </form>
+    <div class="login-foot">
+      <i class="fa-solid fa-lock"></i> Secure encrypted session · stays signed in
+    </div>
+  </div>
+</div>
 
-async function viewUsers(){
-  const r = await api('/api/admin/users');
-  $('main').innerHTML = `
-    <div class="h1">Users (${r.users.length})</div>
-    <div class="card" style="padding:6px 12px;overflow-x:auto">
-      <table><thead><tr><th>Name</th><th>Email</th><th>Wallet</th><th>Tier</th><th>Test</th><th>Verified</th><th>Status</th><th>Actions</th></tr></thead>
-      <tbody>${r.users.map(u=>`
-        <tr>
-          <td><b>${esc(u.name)}</b></td><td>${esc(u.email)}</td>
-          <td><b>${money(u.wallet)}</b></td>
-          <td><span class="pill p-blue">${u.tier}</span></td>
-          <td>${u.testPassed?'<span class="pill p-green">passed</span>':'<span class="pill p-amber">pending</span>'}</td>
-          <td>${u.verified?'<span style="color:#1d9bf0;font-weight:800">✓</span>':'—'}</td>
-          <td>${u.suspended?'<span class="pill p-red">suspended</span>':'<span class="pill p-green">active</span>'}</td>
-          <td style="white-space:nowrap">
-            <select onchange="setTier('${u.id}',this.value)" style="width:auto;padding:6px 8px;display:inline-block">
-              <option value="">Tier…</option><option value="basic">Basic</option><option value="premium">Premium</option><option value="advanced">Advanced</option><option value="pro">Pro</option><option value="advancedPro">Advanced Pro</option>
-            </select>
-            <button class="btn btn-ghost btn-sm" onclick="adjust('${u.id}')">± KES</button>
-            <button class="btn ${u.suspended?'btn-primary':'btn-danger'} btn-sm" onclick="suspend('${u.id}',${!u.suspended})">${u.suspended?'Unsuspend':'Suspend'}</button>
-          </td>
-        </tr>`).join('')}</tbody></table>
-    </div>`;
-}
-async function setTier(id, tier){ if(!tier) return; try{ await api(`/api/admin/users/${id}/tier`,{method:'POST',body:JSON.stringify({tier})}); toast('Tier updated'); }catch(e){ toast(e.message);} }
-async function suspend(id, s){ try{ await api(`/api/admin/users/${id}/suspend`,{method:'POST',body:JSON.stringify({suspended:s})}); toast(s?'User suspended':'User reinstated'); viewUsers(); }catch(e){ toast(e.message);} }
-async function adjust(id){
-  const amt = prompt('Amount in KES (negative to deduct):'); if(!amt) return;
-  const note = prompt('Reason / note:') || 'Admin adjustment';
-  try{ await api(`/api/admin/users/${id}/adjust`,{method:'POST',body:JSON.stringify({amount:Number(amt),note})}); toast('Wallet adjusted'); viewUsers(); }catch(e){ toast(e.message);}
-}
+<!-- ============ DASHBOARD ============ -->
+<div id="dashboard" class="dashboard hidden">
+  <!-- SIDEBAR -->
+  <aside class="sidebar">
+    <div class="sb-logo">
+      <div class="logo-icon sm"><i class="fa-solid fa-shield-halved"></i></div>
+      <div><strong>CampusConnect</strong><small>Admin v1.0</small></div>
+    </div>
+    <nav class="sb-nav">
+      <button class="sb-item active" data-view="overview"><i class="fa-solid fa-gauge-high"></i><span>Overview</span></button>
+      <button class="sb-item" data-view="users"><i class="fa-solid fa-users"></i><span>Users</span></button>
+      <button class="sb-item" data-view="matches"><i class="fa-solid fa-heart"></i><span>Matches</span></button>
+      <button class="sb-item" data-view="messages"><i class="fa-solid fa-comments"></i><span>Messages</span></button>
+      <button class="sb-item" data-view="wallet"><i class="fa-solid fa-wallet"></i><span>Wallet</span></button>
+      <button class="sb-item" data-view="analytics"><i class="fa-solid fa-chart-line"></i><span>Analytics</span></button>
+      <button class="sb-item" data-view="settings"><i class="fa-solid fa-sliders"></i><span>Settings</span></button>
+    </nav>
+    <div class="sb-bottom">
+      <button class="sb-item danger" onclick="doLogout()"><i class="fa-solid fa-right-from-bracket"></i><span>Sign Out</span></button>
+    </div>
+  </aside>
 
-async function viewWd(){
-  const r = await api('/api/admin/withdrawals');
-  $('main').innerHTML = `
-    <div class="h1">Withdrawal requests</div>
-    <div class="card" style="padding:6px 12px;overflow-x:auto">
-      ${r.withdrawals.length ? `<table><thead><tr><th>User</th><th>Amount</th><th>M-Pesa</th><th>Status</th><th>Requested</th><th>Actions</th></tr></thead>
-      <tbody>${r.withdrawals.map(w=>`
-        <tr><td>${esc(w.userId)}</td><td><b>${money(w.amount)}</b></td><td>${esc(w.phone)}</td>
-        <td><span class="pill ${w.status==='paid'?'p-green':w.status==='rejected'?'p-red':'p-amber'}">${w.status}</span></td>
-        <td>${ago(w.at)}</td>
-        <td>${w.status==='pending'?`<button class="btn btn-primary btn-sm" onclick="wd('${w.id}','paid')">Mark paid</button> <button class="btn btn-danger btn-sm" onclick="wd('${w.id}','rejected')">Reject</button>`:'—'}</td></tr>`).join('')}</tbody></table>`
-      : '<p style="color:var(--muted);padding:14px">No withdrawal requests yet.</p>'}
-    </div>`;
-}
-async function wd(id, status){ try{ await api(`/api/admin/withdrawals/${id}`,{method:'POST',body:JSON.stringify({status})}); toast('Updated'); viewWd(); }catch(e){ toast(e.message);} }
+  <!-- MAIN -->
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h2 id="viewTitle">Overview</h2>
+        <p class="muted" id="viewSub">Real-time platform metrics</p>
+      </div>
+      <div class="topbar-right">
+        <button class="icon-btn" onclick="refreshAll()" title="Refresh"><i class="fa-solid fa-rotate"></i></button>
+        <div class="admin-chip"><i class="fa-solid fa-user-shield"></i> Administrator</div>
+      </div>
+    </header>
 
-async function viewAsg(){
-  const r = await api('/api/admin/assignments');
-  $('main').innerHTML = `
-    <div class="h1">Recent task submissions</div>
-    <div class="card" style="padding:6px 12px;overflow-x:auto">
-      ${r.assignments.length ? `<table><thead><tr><th>User</th><th>Task</th><th>Category</th><th>Gross</th><th>Fee</th><th>Net paid</th><th>Submission</th><th>When</th></tr></thead>
-      <tbody>${r.assignments.map(a=>`
-        <tr><td>${esc(a.userId)}</td><td>${esc(a.title)}</td><td><span class="pill p-blue">${esc(a.category)}</span></td>
-        <td>${money(a.gross)}</td><td>${money(a.fee)}</td><td><b>${money(a.net)}</b></td>
-        <td style="max-width:220px;font-size:12px;color:var(--muted)">${esc(a.submission).slice(0,120)}</td><td>${ago(a.at)}</td></tr>`).join('')}</tbody></table>`
-      : '<p style="color:var(--muted);padding:14px">No submissions yet.</p>'}
-    </div>`;
-}
-</script>
+    <!-- OVERVIEW VIEW -->
+    <section class="view active" data-view="overview">
+      <div class="stats-grid">
+        <div class="stat-card grad-1">
+          <div class="sc-icon"><i class="fa-solid fa-users"></i></div>
+          <div class="sc-body"><small>Total Users</small><h3 id="stat-users">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+        <div class="stat-card grad-2">
+          <div class="sc-icon"><i class="fa-solid fa-heart"></i></div>
+          <div class="sc-body"><small>Matches</small><h3 id="stat-matches">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+        <div class="stat-card grad-3">
+          <div class="sc-icon"><i class="fa-solid fa-comments"></i></div>
+          <div class="sc-body"><small>Messages</small><h3 id="stat-messages">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+        <div class="stat-card grad-4">
+          <div class="sc-icon"><i class="fa-solid fa-thumbs-up"></i></div>
+          <div class="sc-body"><small>Total Likes</small><h3 id="stat-likes">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+      </div>
+
+      <div class="row-2">
+        <div class="panel">
+          <div class="panel-h"><h3><i class="fa-solid fa-fire"></i> Vibe Distribution</h3></div>
+          <div class="vibes" id="vibes"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><h3><i class="fa-solid fa-location-dot"></i> Top Counties</h3></div>
+          <div class="counties-bars" id="countyBars"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-h">
+          <h3><i class="fa-solid fa-user-plus"></i> Recent Signups</h3>
+          <button class="link-btn" onclick="switchView('users')">View all →</button>
+        </div>
+        <div class="recent-list" id="recentUsers"></div>
+      </div>
+    </section>
+
+    <!-- USERS VIEW -->
+    <section class="view" data-view="users">
+      <div class="panel">
+        <div class="panel-h">
+          <h3><i class="fa-solid fa-users"></i> All Users <span class="pill" id="usersCount">0</span></h3>
+          <input type="text" id="userSearch" placeholder="Search by name, email, county..." class="search-input" oninput="renderUsers()" />
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>User</th><th>Email</th><th>Age</th><th>Gender</th><th>Vibe</th><th>Location</th><th>Joined</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="usersTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- MATCHES VIEW -->
+    <section class="view" data-view="matches">
+      <div class="panel">
+        <div class="panel-h">
+          <h3><i class="fa-solid fa-heart"></i> All Matches <span class="pill" id="matchesCount">0</span></h3>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr><th>User A</th><th>User B</th><th>Matched</th></tr>
+            </thead>
+            <tbody id="matchesTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- MESSAGES VIEW -->
+    <section class="view" data-view="messages">
+      <div class="panel">
+        <div class="panel-h">
+          <h3><i class="fa-solid fa-comments"></i> Recent Messages <span class="pill" id="msgsCount">0</span></h3>
+        </div>
+        <div class="msg-feed" id="msgsFeed"></div>
+      </div>
+    </section>
+
+    <!-- WALLET VIEW -->
+    <section class="view" data-view="wallet">
+      <div class="stats-grid wallet-stats">
+        <div class="stat-card grad-4">
+          <div class="sc-icon"><i class="fa-solid fa-circle-check"></i></div>
+          <div class="sc-body"><small>Successful</small><h3 id="w-success">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+        <div class="stat-card grad-2">
+          <div class="sc-icon"><i class="fa-solid fa-sack-dollar"></i></div>
+          <div class="sc-body"><small>Revenue (KES)</small><h3 id="w-revenue">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+        <div class="stat-card grad-3">
+          <div class="sc-icon"><i class="fa-solid fa-ban"></i></div>
+          <div class="sc-body"><small>Cancelled</small><h3 id="w-cancelled">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+        <div class="stat-card grad-1">
+          <div class="sc-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+          <div class="sc-body"><small>Failed / Timeout</small><h3 id="w-failed">0</h3></div>
+          <div class="sc-spark"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-h">
+          <h3><i class="fa-solid fa-wallet"></i> Transactions <span class="pill" id="walletCount">0</span></h3>
+          <div class="wallet-filters">
+            <button class="filter-btn active" data-f="all">All</button>
+            <button class="filter-btn" data-f="successful">Successful</button>
+            <button class="filter-btn" data-f="cancelled">Cancelled</button>
+            <button class="filter-btn" data-f="failed">Failed</button>
+            <button class="filter-btn" data-f="timeout">Timeout</button>
+            <button class="filter-btn" data-f="pending">Pending</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr><th>Payment ID</th><th>User</th><th>Type</th><th>Amount</th><th>Phone</th><th>Status</th><th>KCB Ref</th><th>Date</th></tr>
+            </thead>
+            <tbody id="walletTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ANALYTICS VIEW -->
+    <section class="view" data-view="analytics">
+      <div class="row-2">
+        <div class="panel">
+          <div class="panel-h"><h3><i class="fa-solid fa-venus-mars"></i> Gender Split</h3></div>
+          <div class="gender-donut" id="genderDonut"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><h3><i class="fa-solid fa-chart-column"></i> Vibe Chart</h3></div>
+          <div class="vibe-chart" id="vibeChart"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-h"><h3><i class="fa-solid fa-earth-africa"></i> Full County Breakdown</h3></div>
+        <div class="counties-bars big" id="countyBarsFull"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS VIEW -->
+    <section class="view" data-view="settings">
+      <div class="panel">
+        <div class="panel-h"><h3><i class="fa-solid fa-sliders"></i> System Settings</h3></div>
+        <div class="settings-grid">
+          <div class="set-item">
+            <div><strong>API Status</strong><small>Backend health check</small></div>
+            <div id="apiStatus" class="status-dot"><span></span> Checking...</div>
+          </div>
+          <div class="set-item">
+            <div><strong>Admin Password</strong><small>Change via environment variable ADMIN_PASSWORD on Render</small></div>
+            <code>••••••••••</code>
+          </div>
+          <div class="set-item">
+            <div><strong>JWT Session</strong><small>Stays signed in for 30 days — no surprise logouts on refresh or idle.</small></div>
+            <span class="pill green">Active</span>
+          </div>
+          <div class="set-item">
+            <div><strong>Data Storage</strong><small>In-memory (resets on server restart)</small></div>
+            <span class="pill orange">Ephemeral</span>
+          </div>
+          <div class="set-item">
+            <div><strong>Frontend URL</strong><small>Integrated with backend at same origin</small></div>
+            <a href="/" target="_blank" class="link-btn">Open App →</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Toast -->
+<div id="toast" class="toast"></div>
+
+<script src="script.js"></script>
 </body>
 </html>

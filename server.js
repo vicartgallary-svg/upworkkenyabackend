@@ -1,771 +1,255 @@
-'use strict';
-
-/**
- * Upwork Kenya - backend server
- * Express + pure-JS JSON datastore. No native modules -> builds cleanly on Render.
- */
-
 const express = require('express');
-const crypto = require('crypto');
+const cors = require('cors');
+const helmet = require('helmet');
 const path = require('path');
-const db = require('./db');
-const { dailyTasksFor } = require('./tasks.seed');
+const rateLimit = require('express-rate-limit');
+const compression = require('compression');
+require('dotenv').config();
+
+const authRoutes = require('./routes/auth');
+const userRoutes = require('./routes/users');
+const messageRoutes = require('./routes/messages');
+const metaRoutes = require('./routes/meta');
+const chatbotRoutes = require('./routes/chatbot');
+const adminRoutes = require('./routes/admin');
+const postRoutes = require('./routes/posts');
+const notificationRoutes = require('./routes/notifications');
+const billingRoutes = require('./routes/billing');
+const storyRoutes = require('./routes/stories');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '11upwork72';
-const SESSION_SECRET = process.env.SESSION_SECRET || 'upwork-ke-dev-secret-change-me';
+// Trust the first proxy hop (Netlify -> Render). Without this, Express only
+// ever sees the Netlify edge IP, so the rate limiter below buckets ALL
+// visitors together and a handful of active users exhaust the shared bucket
+// -> every visitor gets 429 "Server is busy" at the same time.
+app.set('trust proxy', 1);
+const PORT = process.env.PORT || 5000;
 
-app.use(express.json({ limit: '2mb' }));
+// Helmet with relaxed CSP so inline scripts (admin panel, frontend) work
+app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginEmbedderPolicy: false,
+  crossOriginResourcePolicy: { policy: 'cross-origin' }
+}));
+app.use(compression()); // gzip all JSON/static responses — much faster on mobile networks
 
-/* CORS: allow the frontend (any origin) to call this API. No behaviour change for same-origin. */
+// CORS lockdown: only your own frontends may call the API cross-origin.
+// Set ALLOWED_ORIGINS in Render as a comma-separated list, e.g.
+//   ALLOWED_ORIGINS=https://yourapp.netlify.app,https://your-admin.netlify.app
+// Same-origin calls (the Netlify proxy) carry no Origin header and always pass.
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+// Your Netlify sites (frontend + vault admin) are ALWAYS allowed, even if
+// ALLOWED_ORIGINS is not configured on Render. This prevents the CORS 500 that
+// disconnected the Netlify admin panel from the backend. Any extra origins you
+// set in ALLOWED_ORIGINS are added on top. A blocked origin now returns a clean
+// 403 JSON instead of an unhandled 500, so the frontend can show a real message.
+// The vault admin lives at cumpusconnectadmin123.netlify.app — its origin MUST
+// be here or the export loop is blocked by CORS and the vault stays empty even
+// though the backend has data. The legacy cumpusadmin.netlify.app is kept for
+// safety, and the production frontend + www + Netlify preview URL are added so
+// no browser is ever rejected by CORS.
+[
+  'https://cumpusconnectadmin123.netlify.app',
+  'https://cumpusadmin.netlify.app',
+  'https://cumpusconnect.co.ke',
+  'https://www.cumpusconnect.co.ke'
+].forEach(o => {
+  if (allowedOrigins.indexOf(o) === -1) allowedOrigins.push(o);
+});
+app.use(cors({
+  origin: function (origin, cb) {
+    // No Origin header => same-origin (Netlify proxy), curl, or server-to-server => allow.
+    if (!origin) return cb(null, true);
+    // If no allow-list is configured yet, stay permissive so nothing breaks.
+    if (allowedOrigins.length === 0) return cb(null, true);
+    if (allowedOrigins.indexOf(origin) !== -1) return cb(null, true);
+    // Clean, non-crashing rejection (403) instead of an unhandled 500 error.
+    return cb(null, false);
+  },
+  credentials: true
+}));
+app.use(express.json({ limit: '25mb' })); // raised for photo/video uploads as data URLs
+
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10000, // generous per-IP bucket: the app polls regularly, and with 'trust proxy' set each real visitor now gets their OWN bucket, so ~1000 concurrent users never trip this — it now only stops genuine single-IP abuse
+  standardHeaders: true,
+  legacyHeaders: false,
+  // ALWAYS answer with JSON so clients never crash parsing the plain-text
+  // "Too many requests" body ("Unexpected token 'T' ... is not valid JSON")
+  handler: (req, res) => res.status(429).json({ error: 'Server is busy — please wait a few seconds and try again.' })
+});
+app.use('/api/', limiter);
+
+// Auto-persist: after any successful write, save the in-memory store to disk
+// (debounced) so a free-tier sleep/restart never loses users or payments.
+const { persist } = require('./data/store');
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', req.headers.origin || '*');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, x-auth-token, x-admin-key');
-  res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  res.on('finish', () => {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && res.statusCode < 400) persist();
+  });
   next();
 });
 
-app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
+app.get('/health', (req, res) => res.json({ ok: true, ts: Date.now() }));
 
-/* ---------------------------------- auth ---------------------------------- */
-
-function hashPassword(pw, salt) {
-  salt = salt || crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(pw, salt, 64).toString('hex');
-  return salt + ':' + hash;
-}
-function verifyPassword(pw, stored) {
-  const [salt, hash] = String(stored || '').split(':');
-  if (!salt || !hash) return false;
-  const test = crypto.scryptSync(pw, salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(test, 'hex'));
-}
-function token() { return crypto.randomBytes(32).toString('hex'); }
-function sign(s) { return crypto.createHmac('sha256', SESSION_SECRET).update(s).digest('hex').slice(0, 16); }
-
-function publicUser(u) {
-  if (!u) return null;
-  const { passwordHash, ...rest } = u;
-  return rest;
-}
-
-function getSessionUser(req) {
-  const t = req.headers['x-auth-token'] || (req.query && req.query.token);
-  if (!t) return null;
-  const data = db.load();
-  const sess = data.sessions[t];
-  if (!sess) return null;
-  const u = data.users.find(x => x.id === sess.userId);
-  return u || null;
-}
-
-function requireAuth(req, res, next) {
-  const u = getSessionUser(req);
-  if (!u) return res.status(401).json({ error: 'Please log in first.' });
-  if (u.suspended) return res.status(403).json({ error: 'Account suspended. Contact support.' });
-  req.user = u;
-  next();
-}
-
-function requireAdmin(req, res, next) {
-  const key = req.headers['x-admin-key'] || (req.query && req.query.key);
-  if (key !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Invalid admin credentials.' });
-  next();
-}
-
-function addTx(userId, type, amount, note) {
-  const data = db.load();
-  const u = data.users.find(x => x.id === userId);
-  if (!u) return null;
-  u.wallet = Math.round((u.wallet + amount) * 100) / 100;
-  const tx = { id: db.uid('tx'), userId, type, amount, note, at: Date.now(), balanceAfter: u.wallet };
-  data.transactions.unshift(tx);
-  db.save();
-  return tx;
-}
-
-function notify(userId, text, kind) {
-  const data = db.load();
-  data.notifications.unshift({ id: db.uid('ntf'), userId, text, kind: kind || 'info', read: false, at: Date.now() });
-  db.save();
-}
-
-/* ------------------------------ auth routes ------------------------------- */
-
-app.post('/api/register', (req, res) => {
-  const { name, email, password } = req.body || {};
-  if (!name || !email || !password) return res.status(400).json({ error: 'Name, email and password are required.' });
-  if (String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-  const data = db.load();
-  const em = String(email).trim().toLowerCase();
-  if (data.users.some(u => u.email === em)) return res.status(409).json({ error: 'That email is already registered. Try logging in.' });
-  const u = {
-    id: db.uid('usr'),
-    name: String(name).trim(),
-    email: em,
-    passwordHash: hashPassword(password),
-    wallet: 0,
-    tier: 'basic',                 // basic | premium | advanced | pro | advancedPro (auto-upgrades with earnings)
-    verified: false,
-    investments: [],               // active + withdrawn Investor Funds positions
-    avatar: '',
-    bio: '', skills: [], experience: '',
-    testPassed: false, bestWpm: 0,
-    suspended: false,
-    createdAt: Date.now(),
-    lastDailyReset: ''
-  };
-  data.users.push(u);
-  const t = token();
-  data.sessions[t] = { userId: u.id, createdAt: Date.now() };
-  notify(u.id, 'Karibu! Welcome to Upwork Kenya. Complete your profile and pass the typing test to unlock tasks.', 'success');
-  db.save();
-  res.json({ token: t, user: publicUser(u) });
-});
-
-app.post('/api/login', (req, res) => {
-  const { email, password } = req.body || {};
-  const data = db.load();
-  const u = data.users.find(x => x.email === String(email || '').trim().toLowerCase());
-  if (!u || !verifyPassword(password || '', u.passwordHash)) {
-    return res.status(401).json({ error: 'Incorrect email or password.' });
-  }
-  const t = token();
-  data.sessions[t] = { userId: u.id, createdAt: Date.now() };
-  db.save();
-  res.json({ token: t, user: publicUser(u) });
-});
-
-app.post('/api/logout', requireAuth, (req, res) => {
-  const data = db.load();
-  const t = req.headers['x-auth-token'];
-  delete data.sessions[t];
-  db.save();
-  res.json({ ok: true });
-});
-
-app.post('/api/forgot-password', (req, res) => {
-  const { email } = req.body || {};
-  const data = db.load();
-  const u = data.users.find(x => x.email === String(email || '').trim().toLowerCase());
-  // Always respond OK to avoid leaking which emails exist
-  if (u) {
-    const t = token() + sign(u.id);
-    data.resetTokens[t] = { email: u.email, expiresAt: Date.now() + 15 * 60 * 1000 };
-    // No SMTP on free hosting: surface the reset link (demo). In production, email it.
-    console.log(`[reset] link for ${u.email}: /reset.html?token=${t}`);
-    db.save();
-    return res.json({ ok: true, message: 'If that email exists, a reset link has been created.', devResetToken: t });
-  }
-  res.json({ ok: true, message: 'If that email exists, a reset link has been created.' });
-});
-
-app.post('/api/reset-password', (req, res) => {
-  const { token: tk, password } = req.body || {};
-  const data = db.load();
-  const rec = data.resetTokens[tk];
-  if (!rec || rec.expiresAt < Date.now()) return res.status(400).json({ error: 'Reset link is invalid or expired.' });
-  if (String(password || '').length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-  const u = data.users.find(x => x.email === rec.email);
-  if (!u) return res.status(400).json({ error: 'Account not found.' });
-  u.passwordHash = hashPassword(password);
-  delete data.resetTokens[tk];
-  db.save();
-  res.json({ ok: true });
-});
-
-app.get('/api/me', requireAuth, (req, res) => res.json({ user: publicUser(req.user) }));
-
-/* -------------------------------- profile --------------------------------- */
-
-app.put('/api/profile', requireAuth, (req, res) => {
-  const { name, bio, skills, experience, avatar } = req.body || {};
-  const u = req.user;
-  if (name) u.name = String(name).trim().slice(0, 60);
-  if (bio !== undefined) u.bio = String(bio).slice(0, 500);
-  if (Array.isArray(skills)) u.skills = skills.map(s => String(s).slice(0, 40)).slice(0, 12);
-  if (experience !== undefined) u.experience = String(experience).slice(0, 500);
-  if (avatar !== undefined) u.avatar = String(avatar).slice(0, 300);
-  db.save();
-  res.json({ user: publicUser(u) });
-});
-
-app.post('/api/typing-test', requireAuth, (req, res) => {
-  const { wpm, accuracy } = req.body || {};
-  const w = Number(wpm) || 0, a = Number(accuracy) || 0;
-  const u = req.user;
-  if (w > u.bestWpm) u.bestWpm = Math.round(w);
-  const passed = w >= 20 && a >= 85;
-  if (passed && !u.testPassed) {
-    u.testPassed = true;
-    notify(u.id, `Excellent! You passed the typing test (${Math.round(w)} WPM, ${Math.round(a)}% accuracy). Tasks are now unlocked — start earning!`, 'success');
-  }
-  db.save();
-  res.json({ passed, bestWpm: u.bestWpm, testPassed: u.testPassed });
-});
-
-app.post('/api/verify', requireAuth, (req, res) => {
-  // Paid verification badge (KES 450). In production, confirm M-Pesa payment first.
-  const data = db.load();
-  const u = req.user;
-  if (u.verified) return res.json({ ok: true, user: publicUser(u), message: 'Already verified.' });
-  const { mpesaRef } = req.body || {};
-  if (!mpesaRef || String(mpesaRef).trim().length < 6) {
-    return res.status(400).json({ error: 'Enter your M-Pesa confirmation code for the KES 450 verification payment.' });
-  }
-  u.verified = true;
-  u.verificationRef = String(mpesaRef).trim();
-  notify(u.id, 'You are now a Verified freelancer! The blue badge is on your profile and you receive priority gigs.', 'success');
-  db.save();
-  res.json({ ok: true, user: publicUser(u) });
-});
-
-/* ----------------------------- tasks & earning ----------------------------- */
-
-/* Earning packages. You NEVER pay to work here — packages unlock automatically
-   as your lifetime earnings hit each milestone. Verified members get +1 task/day
-   and a 15% pay boost on every gig. */
-const PACKAGES = {
-  basic:       { name: 'Basic',        order: 1, tasksPerDay: 2, payPerTask: 45,  unlockAt: 0,    color: '#22c55e', tagline: 'Start here — unlocked for everyone' },
-  premium:     { name: 'Premium',      order: 2, tasksPerDay: 2, payPerTask: 50,  unlockAt: 1500, color: '#0ea5a0', tagline: 'A step up for consistent earners' },
-  advanced:    { name: 'Advanced',     order: 3, tasksPerDay: 2, payPerTask: 60,  unlockAt: 2000, color: '#3b82f6', tagline: 'Higher-paying gigs every day' },
-  pro:         { name: 'Pro',          order: 4, tasksPerDay: 3, payPerTask: 100, unlockAt: 3000, color: '#8b5cf6', tagline: 'Three gigs a day, serious income' },
-  advancedPro: { name: 'Advanced Pro', order: 5, tasksPerDay: 3, payPerTask: 200, unlockAt: 5000, color: '#f59e0b', tagline: 'Top tier — maximum daily earnings' }
-};
-
-/* Investor Funds: fixed, sustainable returns paid ONCE at plan maturity.
-   Funds are locked for the plan period, then withdrawn back to the earnings wallet. */
-const INVEST_PLANS = [
-  { id: 'weekly',  name: '7-Day Plan',   days: 7,   rate: 0.02, desc: 'Short lock-in, modest fixed return' },
-  { id: 'monthly', name: '30-Day Plan',  days: 30,  rate: 0.05, desc: 'One month lock-in, higher fixed return' },
-  { id: 'annual',  name: '365-Day Plan', days: 365, rate: 0.20, desc: 'Long-term lock-in, best fixed return' }
-];
-
-function payForTierFactory(u) {
-  const p = PACKAGES[u.tier] || PACKAGES.basic;
-  const boost = u.verified ? 1.15 : 1;
-  return () => Math.round(p.payPerTask * boost);
-}
-
-function lifetimeEarned(data, userId) {
-  const fromTasks = data.assignments.filter(a => a.userId === userId).reduce((s, a) => s + (a.gross || a.net || 0), 0);
-  const fromOrders = data.orders.filter(o => o.sellerId === userId && o.status === 'completed').reduce((s, o) => s + o.price, 0);
-  return fromTasks + fromOrders;
-}
-
-function checkTierUpgrade(u, data) {
-  const earned = lifetimeEarned(data, u.id);
-  let best = 'basic';
-  for (const [key, p] of Object.entries(PACKAGES)) {
-    if (earned >= p.unlockAt && p.order > PACKAGES[best].order) best = key;
-  }
-  if (best !== u.tier) {
-    u.tier = best;
-    const p = PACKAGES[best];
-    notify(u.id, `Package upgraded to ${p.name}! You now receive ${p.tasksPerDay} tasks/day at KES ${p.payPerTask} each — up to KES ${p.tasksPerDay * p.payPerTask} per day.`, 'success');
-    return true;
-  }
-  return false;
-}
-
-app.get('/api/tasks/today', requireAuth, (req, res) => {
-  const u = req.user;
-  if (!u.testPassed) return res.status(403).json({ error: 'Pass the typing test first to unlock daily tasks.', needsTest: true });
-  const data = db.load();
-  const t = PACKAGES[u.tier] || PACKAGES.basic;
-  const count = t.tasksPerDay + (u.verified ? 1 : 0);
-  const tasks = dailyTasksFor(u.id, count, payForTierFactory(u));
-  const today = new Date().toISOString().slice(0, 10);
-  const doneToday = data.assignments.filter(a => a.userId === u.id && a.day === today).map(a => a.taskKey);
-  res.json({ tier: u.tier, tierInfo: t, tasks: tasks.map(x => ({ ...x, done: doneToday.includes(x.key) })) });
-});
-
-app.post('/api/tasks/submit', requireAuth, (req, res) => {
-  const { taskKey, submission } = req.body || {};
-  const u = req.user;
-  if (!u.testPassed) return res.status(403).json({ error: 'Pass the typing test first.' });
-  const data = db.load();
-  const today = new Date().toISOString().slice(0, 10);
-  const [day] = String(taskKey || '').split(':');
-  if (day !== today) return res.status(400).json({ error: 'That task has expired. New tasks arrive daily.' });
-  if (data.assignments.some(a => a.userId === u.id && a.taskKey === taskKey)) {
-    return res.status(409).json({ error: 'You already submitted this task today.' });
-  }
-  if (!submission || String(submission).trim().length < 20) {
-    return res.status(400).json({ error: 'Your submission is too short — add a note or link to your delivered work (min 20 characters).' });
-  }
-  const tasks = dailyTasksFor(u.id, 16, payForTierFactory(u));
-  const task = tasks.find(x => x.key === taskKey);
-  if (!task) return res.status(404).json({ error: 'Task not found.' });
-  // Auto-approve at demo scale; flag for admin review too.
-  const fee = Math.round(task.pay * (db.load().settings.platformFeePct / 100));
-  const net = task.pay - fee;
-  data.assignments.unshift({ id: db.uid('asg'), userId: u.id, taskKey, day: today, title: task.title, category: task.category, gross: task.pay, fee, net, status: 'approved', submission: String(submission).slice(0, 2000), at: Date.now() });
-  addTx(u.id, 'earning', net, `Task: ${task.title} (gross KES ${task.pay}, platform fee KES ${fee})`);
-  notify(u.id, `Task approved — KES ${net} added to your wallet.`, 'success');
-  checkTierUpgrade(u, db.load());
-  db.saveNow();
-  res.json({ ok: true, earned: net, wallet: u.wallet });
-});
-
-app.get('/api/earnings', requireAuth, (req, res) => {
-  const data = db.load();
-  const mine = data.assignments.filter(a => a.userId === req.user.id);
-  const today = new Date().toISOString().slice(0, 10);
+app.get('/api', (req, res) => {
   res.json({
-    wallet: req.user.wallet,
-    todayCount: mine.filter(a => a.day === today).length,
-    totalEarned: mine.reduce((s, a) => s + a.net, 0),
-    recent: mine.slice(0, 20),
-    transactions: data.transactions.filter(t => t.userId === req.user.id).slice(0, 30)
+    name: 'CampusConnect API',
+    version: '1.1.0',
+    status: 'running'
   });
 });
 
-/* ------------------------------- packages ---------------------------------- */
+app.use('/api/auth', authRoutes);
+app.use('/api/users', userRoutes);
+app.use('/api/messages', messageRoutes);
+app.use('/api/meta', metaRoutes);
+app.use('/api/chatbot', chatbotRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/posts', postRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/billing', billingRoutes);
+app.use('/api/stories', storyRoutes);
 
-app.get('/api/packages', requireAuth, (req, res) => {
-  const data = db.load();
-  const earned = lifetimeEarned(data, req.user.id);
-  const ordered = Object.entries(PACKAGES).sort((a, b) => a[1].order - b[1].order);
+// KCB Buni STK Push callback — also accepted at the bare /callback path so
+// the KCB_CALLBACK_URL configured on the merchant portal can point either
+// to /callback or /api/billing/callback and both will work.
+app.post('/callback', express.json({ limit: '2mb' }), billingRoutes.kcbCallback);
+
+// Serve the admin panel on a NON-OBVIOUS, configurable path so it is not
+// discoverable by guessing "/admin". Set ADMIN_PATH on Render (e.g.
+// "/manage-x7k2p9q4") — the default here is already non-guessable.
+const ADMIN_PATH = process.env.ADMIN_PATH || '/manage-x7k2p9q4';
+app.use(ADMIN_PATH, express.static(path.join(__dirname, 'public', 'admin'), { maxAge: '1h' }));
+// API-only root response (frontend lives on Netlify) — do NOT advertise the
+// admin path or route list here.
+app.get('/', (req, res) => {
   res.json({
-    tier: req.user.tier,
-    earned,
-    verified: !!req.user.verified,
-    packages: ordered.map(([key, p]) => ({
-      key, name: p.name, order: p.order, color: p.color, tagline: p.tagline,
-      tasksPerDay: p.tasksPerDay, payPerTask: p.payPerTask,
-      daily: p.tasksPerDay * p.payPerTask,
-      unlockAt: p.unlockAt,
-      unlocked: earned >= p.unlockAt,
-      current: req.user.tier === key
-    }))
+    name: 'CampusConnect API',
+    version: '1.0.0',
+    status: 'running'
   });
 });
 
-/* --------------------------------- wallet ---------------------------------- */
+// Restore the persisted store FIRST (survives free-tier sleep/restart so users
+// are never "logged out" by data loss). Demo-account seeding has been REMOVED —
+// the platform only ever shows real registered members now.
+const { loadFromDisk, loadFromNeon, saveNow } = require('./data/store');
+loadFromDisk();
 
-app.post('/api/wallet/deposit', requireAuth, (req, res) => {
-  const { amount, mpesaRef } = req.body || {};
-  const amt = Math.floor(Number(amount));
-  if (!amt || amt < 50) return res.status(400).json({ error: 'Minimum deposit is KES 50.' });
-  if (!mpesaRef || String(mpesaRef).trim().length < 6) {
-    return res.status(400).json({ error: 'Enter your M-Pesa confirmation code for the deposit.' });
-  }
-  const data = db.load();
-  data.deposits = data.deposits || [];
-  data.deposits.unshift({ id: db.uid('dep'), userId: req.user.id, amount: amt, ref: String(mpesaRef).trim(), status: 'pending', at: Date.now() });
-  notify(req.user.id, `Deposit of KES ${amt} received (ref ${String(mpesaRef).trim()}). It will reflect in your earnings wallet once confirmed.`, 'info');
-  db.save();
-  res.json({ ok: true });
-});
-
-/* ----------------------------- investor funds ------------------------------ */
-
-app.get('/api/invest', requireAuth, (req, res) => {
-  const u = req.user;
-  const now = Date.now();
-  const investments = (u.investments || []).map(x => ({
-    ...x,
-    planName: (INVEST_PLANS.find(p => p.id === x.planId) || {}).name || x.planId,
-    matured: now >= x.maturesAt
-  }));
-  const active = investments.filter(i => i.status === 'active');
-  res.json({
-    plans: INVEST_PLANS,
-    wallet: u.wallet,
-    investBalance: active.reduce((s, i) => s + i.amount, 0),
-    projected: active.reduce((s, i) => s + i.amount + i.interest, 0),
-    investments: investments.slice(0, 40)
-  });
-});
-
-app.post('/api/invest/deposit', requireAuth, (req, res) => {
-  const { planId, amount } = req.body || {};
-  const plan = INVEST_PLANS.find(p => p.id === planId);
-  if (!plan) return res.status(400).json({ error: 'Choose a valid plan.' });
-  const amt = Math.floor(Number(amount));
-  if (!amt || amt < 100) return res.status(400).json({ error: 'Minimum investment is KES 100.' });
-  const data = db.load();
-  const u = req.user;
-  if (amt > u.wallet) return res.status(400).json({ error: 'Insufficient earnings-wallet balance. Top up via Wallet then Deposit first.' });
-  const interest = Math.round(amt * plan.rate);
-  u.wallet = Math.round((u.wallet - amt) * 100) / 100;
-  data.transactions.unshift({ id: db.uid('tx'), userId: u.id, type: 'invest', amount: -amt, note: `Moved to Investor Funds — ${plan.name}`, at: Date.now(), balanceAfter: u.wallet });
-  u.investments = u.investments || [];
-  const maturesAt = Date.now() + plan.days * 86400000;
-  u.investments.unshift({ id: db.uid('inv'), planId: plan.id, amount: amt, interest, startAt: Date.now(), maturesAt, status: 'active' });
-  notify(u.id, `KES ${amt} invested in the ${plan.name}. On ${new Date(maturesAt).toLocaleDateString('en-KE')} you can withdraw KES ${amt + interest} to your earnings wallet.`, 'success');
-  db.saveNow();
-  res.json({ ok: true, wallet: u.wallet });
-});
-
-app.post('/api/invest/withdraw/:id', requireAuth, (req, res) => {
-  const u = req.user;
-  const inv = (u.investments || []).find(x => x.id === req.params.id);
-  if (!inv) return res.status(404).json({ error: 'Investment not found.' });
-  if (inv.status !== 'active') return res.status(400).json({ error: 'This investment was already withdrawn.' });
-  if (Date.now() < inv.maturesAt) {
-    const daysLeft = Math.ceil((inv.maturesAt - Date.now()) / 86400000);
-    return res.status(400).json({ error: `Plan not matured yet — ${daysLeft} day(s) remaining. Funds unlock on ${new Date(inv.maturesAt).toLocaleDateString('en-KE')}.` });
-  }
-  inv.status = 'withdrawn';
-  inv.withdrawnAt = Date.now();
-  addTx(u.id, 'invest_return', inv.amount + inv.interest, `Investor Funds payout — principal KES ${inv.amount} + return KES ${inv.interest}`);
-  notify(u.id, `Investor Funds payout: KES ${inv.amount + inv.interest} moved to your earnings wallet.`, 'success');
-  db.saveNow();
-  res.json({ ok: true, wallet: u.wallet });
-});
-
-app.post('/api/wallet/withdraw', requireAuth, (req, res) => {
-  const { amount, phone } = req.body || {};
-  const amt = Math.floor(Number(amount));
-  const data = db.load();
-  const u = req.user;
-  const min = data.settings.minWithdrawal;
-  if (!amt || amt < min) return res.status(400).json({ error: `Minimum withdrawal is KES ${min}.` });
-  if (amt > u.wallet) return res.status(400).json({ error: 'Insufficient balance.' });
-  if (!phone || !/^(\+?254|0)\d{9}$/.test(String(phone).replace(/\s/g, ''))) {
-    return res.status(400).json({ error: 'Enter a valid M-Pesa phone number (e.g. 0712345678).' });
-  }
-  addTx(u.id, 'withdrawal', -amt, `Withdrawal to M-Pesa ${phone} (processing)`);
-  const data2 = db.load();
-  data2.withdrawals = data2.withdrawals || [];
-  data2.withdrawals.unshift({ id: db.uid('wd'), userId: u.id, amount: amt, phone: String(phone), status: 'pending', at: Date.now() });
-  notify(u.id, `Withdrawal of KES ${amt} received. Payouts are processed within 24 hours.`, 'info');
-  db.saveNow();
-  res.json({ ok: true, wallet: u.wallet });
-});
-
-/* ------------------------------- marketplace ------------------------------- */
-
-app.post('/api/gigs', requireAuth, (req, res) => {
-  const { title, category, price, description } = req.body || {};
-  if (!title || !category || !price) return res.status(400).json({ error: 'Title, category and price are required.' });
-  const data = db.load();
-  const gig = { id: db.uid('gig'), userId: req.user.id, userName: req.user.name, verified: req.user.verified, title: String(title).slice(0, 90), category: String(category), price: Math.max(50, Math.floor(Number(price))), description: String(description || '').slice(0, 800), active: true, at: Date.now() };
-  data.gigs.unshift(gig);
-  db.save();
-  res.json({ ok: true, gig });
-});
-
-app.get('/api/gigs', (req, res) => {
-  const data = db.load();
-  const q = String(req.query.q || '').toLowerCase();
-  let gigs = data.gigs.filter(g => g.active);
-  if (q) gigs = gigs.filter(g => (g.title + g.category + g.description).toLowerCase().includes(q));
-  res.json({ gigs: gigs.slice(0, 60) });
-});
-
-app.delete('/api/gigs/:id', requireAuth, (req, res) => {
-  const data = db.load();
-  const g = data.gigs.find(x => x.id === req.params.id && x.userId === req.user.id);
-  if (!g) return res.status(404).json({ error: 'Gig not found.' });
-  g.active = false;
-  db.save();
-  res.json({ ok: true });
-});
-
-app.post('/api/orders', requireAuth, (req, res) => {
-  const { gigId, brief } = req.body || {};
-  const data = db.load();
-  const g = data.gigs.find(x => x.id === gigId && x.active);
-  if (!g) return res.status(404).json({ error: 'Gig not found.' });
-  if (g.userId === req.user.id) return res.status(400).json({ error: 'You cannot order your own gig.' });
-  const fee = Math.round(g.price * (data.settings.platformFeePct / 100));
-  const order = { id: db.uid('ord'), gigId, gigTitle: g.title, buyerId: req.user.id, buyerName: req.user.name, sellerId: g.userId, price: g.price, fee, status: 'in_progress', brief: String(brief || '').slice(0, 1000), at: Date.now() };
-  data.orders.unshift(order);
-  notify(g.userId, `New order: "${g.title}" (KES ${g.price}). Check your Orders tab.`, 'order');
-  db.save();
-  res.json({ ok: true, order });
-});
-
-app.get('/api/orders', requireAuth, (req, res) => {
-  const data = db.load();
-  res.json({
-    buying: data.orders.filter(o => o.buyerId === req.user.id).slice(0, 30),
-    selling: data.orders.filter(o => o.sellerId === req.user.id).slice(0, 30)
-  });
-});
-
-app.post('/api/orders/:id/complete', requireAuth, (req, res) => {
-  const data = db.load();
-  const o = data.orders.find(x => x.id === req.params.id);
-  if (!o) return res.status(404).json({ error: 'Order not found.' });
-  if (o.buyerId !== req.user.id && o.sellerId !== req.user.id) return res.status(403).json({ error: 'Not your order.' });
-  if (o.status !== 'in_progress') return res.status(400).json({ error: 'Order already closed.' });
-  o.status = 'completed';
-  o.completedAt = Date.now();
-  addTx(o.sellerId, 'earning', o.price - o.fee, `Order completed: "${o.gigTitle}" (gross KES ${o.price}, fee KES ${o.fee})`);
-  notify(o.buyerId, `Order "${o.gigTitle}" marked complete. Asante!`, 'success');
-  const seller = db.load().users.find(x => x.id === o.sellerId);
-  if (seller) checkTierUpgrade(seller, db.load());
-  db.saveNow();
-  res.json({ ok: true });
-});
-
-/* ----------------------------- notifications ------------------------------- */
-
-app.get('/api/notifications', requireAuth, (req, res) => {
-  const data = db.load();
-  const mine = data.notifications.filter(n => n.userId === req.user.id).slice(0, 30);
-  res.json({ notifications: mine, unread: mine.filter(n => !n.read).length });
-});
-app.post('/api/notifications/read', requireAuth, (req, res) => {
-  const data = db.load();
-  data.notifications.forEach(n => { if (n.userId === req.user.id) n.read = true; });
-  db.save();
-  res.json({ ok: true });
-});
-
-/* --------------------------------- admin ----------------------------------- */
-
-app.post('/api/admin/login', (req, res) => {
-  if ((req.body || {}).password !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Wrong password.' });
-  res.json({ ok: true, key: ADMIN_PASSWORD });
-});
-
-app.get('/api/admin/stats', requireAdmin, (req, res) => {
-  const data = db.load();
-  res.json({
-    users: data.users.length,
-    verified: data.users.filter(u => u.verified).length,
-    testsPassed: data.users.filter(u => u.testPassed).length,
-    assignments: data.assignments.length,
-    orders: data.orders.length,
-    gigs: data.gigs.filter(g => g.active).length,
-    pendingWithdrawals: (data.withdrawals || []).filter(w => w.status === 'pending').length,
-    pendingDeposits: (data.deposits || []).filter(d => d.status === 'pending').length,
-    activeInvestments: data.users.reduce((s, u) => s + (u.investments || []).filter(i => i.status === 'active').length, 0),
-    totalInvested: data.users.reduce((s, u) => s + (u.investments || []).filter(i => i.status === 'active').reduce((a, i) => a + i.amount, 0), 0),
-    totalPaidOut: data.transactions.filter(t => t.type === 'earning').reduce((s, t) => s + t.amount, 0),
-    feesCollected: data.assignments.reduce((s, a) => s + (a.fee || 0), 0) + data.orders.filter(o => o.status === 'completed').reduce((s, o) => s + o.fee, 0)
-  });
-});
-
-app.get('/api/admin/users', requireAdmin, (req, res) => {
-  const data = db.load();
-  res.json({ users: data.users.map(u => ({ id: u.id, name: u.name, email: u.email, wallet: u.wallet, tier: u.tier, verified: u.verified, testPassed: u.testPassed, suspended: u.suspended, createdAt: u.createdAt })) });
-});
-
-app.post('/api/admin/users/:id/tier', requireAdmin, (req, res) => {
-  const data = db.load();
-  const u = data.users.find(x => x.id === req.params.id);
-  if (!u) return res.status(404).json({ error: 'User not found.' });
-  const tier = (req.body || {}).tier;
-  if (!PACKAGES[tier]) return res.status(400).json({ error: 'Invalid package.' });
-  u.tier = tier;
-  db.save();
-  res.json({ ok: true });
-});
-
-app.post('/api/admin/users/:id/suspend', requireAdmin, (req, res) => {
-  const data = db.load();
-  const u = data.users.find(x => x.id === req.params.id);
-  if (!u) return res.status(404).json({ error: 'User not found.' });
-  u.suspended = !!(req.body || {}).suspended;
-  db.save();
-  res.json({ ok: true });
-});
-
-app.post('/api/admin/users/:id/adjust', requireAdmin, (req, res) => {
-  const amt = Number((req.body || {}).amount);
-  if (!amt) return res.status(400).json({ error: 'Amount required.' });
-  const tx = addTx(req.params.id, 'admin_adjustment', amt, (req.body || {}).note || 'Admin adjustment');
-  if (!tx) return res.status(404).json({ error: 'User not found.' });
-  db.saveNow();
-  res.json({ ok: true, tx });
-});
-
-app.get('/api/admin/withdrawals', requireAdmin, (req, res) => {
-  const data = db.load();
-  res.json({ withdrawals: (data.withdrawals || []).slice(0, 100) });
-});
-
-app.post('/api/admin/withdrawals/:id', requireAdmin, (req, res) => {
-  const data = db.load();
-  const w = (data.withdrawals || []).find(x => x.id === req.params.id);
-  if (!w) return res.status(404).json({ error: 'Not found.' });
-  w.status = (req.body || {}).status === 'paid' ? 'paid' : 'rejected';
-  if (w.status === 'rejected') addTx(w.userId, 'refund', w.amount, 'Withdrawal rejected — funds returned');
-  db.saveNow();
-  res.json({ ok: true });
-});
-
-app.get('/api/admin/assignments', requireAdmin, (req, res) => {
-  const data = db.load();
-  res.json({ assignments: data.assignments.slice(0, 100) });
-});
-
-app.get('/api/admin/deposits', requireAdmin, (req, res) => {
-  const data = db.load();
-  res.json({ deposits: (data.deposits || []).slice(0, 100) });
-});
-
-app.post('/api/admin/deposits/:id', requireAdmin, (req, res) => {
-  const data = db.load();
-  const d = (data.deposits || []).find(x => x.id === req.params.id);
-  if (!d) return res.status(404).json({ error: 'Not found.' });
-  if (d.status !== 'pending') return res.status(400).json({ error: 'Already processed.' });
-  d.status = (req.body || {}).status === 'approved' ? 'approved' : 'rejected';
-  if (d.status === 'approved') {
-    addTx(d.userId, 'deposit', d.amount, `M-Pesa deposit confirmed (ref ${d.ref})`);
-    notify(d.userId, `Your deposit of KES ${d.amount} has been confirmed and added to your earnings wallet.`, 'success');
-  } else {
-    notify(d.userId, `Your deposit of KES ${d.amount} (ref ${d.ref}) could not be confirmed. Please contact support.`, 'info');
-  }
-  db.saveNow();
-  res.json({ ok: true });
-});
-
-/* ------------------------- KCB Buni M-Pesa STK push -------------------------- */
-
-const KCB = {
-  key: process.env.KCB_CONSUMER_KEY || '',
-  secret: process.env.KCB_CONSUMER_SECRET || '',
-  tokenUrl: process.env.KCB_TOKEN_ENDPOINT || 'https://api.buni.kcbgroup.com/token',
-  stkUrl: process.env.KCB_STKPUSH_ENDPOINT || 'https://api.buni.kcbgroup.com/mm/api/request/1.0.0/stkpush',
-  shortCode: process.env.KCB_SHORT_CODE || '522522',          // KCB shared short code
-  passKey: process.env.KCB_PASSKEY || '',                     // empty when using the shared short code
-  till: process.env.KCB_TILL_NUMBER || process.env.KCB_SHORT_CODE || '522522',
-  // NB: KCB's gateway validates the callback URL case-sensitively — keep the host lowercase.
-  baseUrl: (process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://upworkkenyabackend.onrender.com').replace(/\/+$/, '').toLowerCase(),
-  callbackUrl: process.env.CALLBACK_URL || ''
-};
-
-let kcbTokenCache = { value: null, expiresAt: 0 };
-
-async function kcbAccessToken() {
-  if (!KCB.key || !KCB.secret) throw new Error('KCB API credentials are not configured on the server.');
-  if (kcbTokenCache.value && Date.now() < kcbTokenCache.expiresAt - 30000) return kcbTokenCache.value;
-  const auth = Buffer.from(KCB.key + ':' + KCB.secret).toString('base64');
-  const r = await fetch(KCB.tokenUrl + '?grant_type=client_credentials', {
-    method: 'POST',
-    headers: { Authorization: 'Basic ' + auth }
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok || !data.access_token) {
-    throw new Error(data.error_description || data.error || ('KCB token request failed (HTTP ' + r.status + ').'));
-  }
-  kcbTokenCache = { value: data.access_token, expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000 };
-  return kcbTokenCache.value;
-}
-
-/* Initiate an STK push (deposit). */
-app.post('/api/pay/kcb/stkpush', requireAuth, async (req, res) => {
+// Boot self-restore: on EVERY boot, hydrate in this priority order:
+//   1. NEON (DATABASE_URL set)  -> the permanent Postgres mirror is the source
+//      of truth and survives every Render redeploy, which the local disk does
+//      not. If Neon is unreachable we fall through to the vault file, and the
+//      periodic mirror below re-establishes the connection automatically.
+//   2. .data/vault-export.json -> the vault bundled in the repo AND rewritten
+//      by the /api/admin/vault/upload endpoint whenever the operator uploads
+//      a new snapshot from the Netlify admin panel.
+//
+// Rewrite of the previous version: it used a `st.users.size >= s.users.length`
+// guard that SILENTLY SKIPPED restore whenever the local store had at least
+// as many users as the snapshot — that meant a redeploy left with a partial
+// or empty store never re-hydrated the users. It now always upserts, which is
+// both idempotent and safe.
+(async () => {
+  let neonApplied = false;
   try {
-    const amt = Math.floor(Number((req.body || {}).amount));
-    if (!amt || amt < 1) return res.status(400).json({ error: 'Enter a valid amount (minimum KES 1).' });
-    if (amt > 300000) return res.status(400).json({ error: 'Amount exceeds the M-Pesa transaction limit.' });
-    let phone = String((req.body || {}).phone || '').replace(/[\s+\-()]/g, '');
-    if (/^0\d{9}$/.test(phone)) phone = '254' + phone.slice(1);
-    if (!/^254\d{9}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid M-Pesa phone number (e.g. 0712345678).' });
-
-    const data = db.load();
-    data.payments = data.payments || [];
-    const ref = ('UPW' + String(req.user.id).slice(-4) + Date.now().toString(36)).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
-    // Per KCB API Integrations guidance: invoiceNumber = KCB Till/Account number,
-    // followed by the account reference, separated by a hash (#) or hyphen (-).
-    const invoiceNumber = KCB.till + '#' + ref;
-    const payment = {
-      id: db.uid('pay'), userId: req.user.id, amount: amt, phone, reference: ref, invoiceNumber,
-      status: 'pending', resultCode: null, resultDesc: '', mpesaReceipt: '',
-      merchantRequestId: '', checkoutRequestId: '', createdAt: Date.now(), updatedAt: Date.now()
-    };
-    data.payments.unshift(payment);
-    db.save();
-
-    const jwt = await kcbAccessToken();
-    const r = await fetch(KCB.stkUrl, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + jwt, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        phoneNumber: phone,
-        amount: String(amt),
-        invoiceNumber: invoiceNumber,
-        sharedShortCode: true,
-        orgShortCode: KCB.shortCode,
-        orgPassKey: KCB.passKey,
-        callbackUrl: KCB.callbackUrl || (KCB.baseUrl + '/api/pay/kcb/callback'),
-        transactionDescription: 'Upwork Kenya'
-      })
-    });
-    const out = await r.json().catch(() => ({}));
-    // KCB Buni wraps the payload as { header:{statusCode,statusDescription}, response:{MerchantRequestID,CheckoutRequestID,ResponseCode,...} }
-    const hdr = out.header || {};
-    const body = out.response || out;
-    payment.gatewayResponse = out;
-    payment.merchantRequestId = body.MerchantRequestID || body.merchantRequestID || '';
-    payment.checkoutRequestId = body.CheckoutRequestID || body.checkoutRequestID || '';
-    payment.updatedAt = Date.now();
-
-    const headerCode = hdr.statusCode !== undefined ? String(hdr.statusCode) : '';
-    const initCode = body.ResponseCode !== undefined ? String(body.ResponseCode) : (headerCode || (r.ok ? '0' : '1'));
-    const accepted = r.ok && (initCode === '0' || headerCode === '0') && (payment.checkoutRequestId || payment.merchantRequestId);
-    if (!accepted) {
-      payment.status = 'failed';
-      payment.resultDesc = body.ResponseDescription || body.CustomerMessage || hdr.statusDescription || body.errorMessage || body.message || ('KCB request failed (HTTP ' + r.status + ').');
-      db.saveNow();
-      return res.status(502).json({ error: payment.resultDesc });
+    neonApplied = await loadFromNeon(); // no-op when DATABASE_URL is not set
+    if (neonApplied) saveNow();         // bring the local disk up to date with Neon
+  } catch (e) {
+    console.error('[neon] Boot hydrate skipped:', e.message);
+  }
+  if (neonApplied) {
+    console.log('Vault boot-restore: SKIPPED — store already hydrated from Neon.');
+    return;
+  }
+  try {
+    const fs = require('fs');
+    const vaultFile = path.join(process.env.DATA_DIR || path.join(__dirname, '.data'), 'vault-export.json');
+    if (!fs.existsSync(vaultFile)) {
+      console.log('Vault boot-restore: no vault-export.json found — skipping (fresh install).');
+      return;
     }
-    payment.resultDesc = body.ResponseDescription || body.CustomerMessage || hdr.statusDescription || 'STK push sent.';
-    db.saveNow();
-    res.json({ ok: true, paymentId: payment.id, message: payment.resultDesc });
-  } catch (e) {
-    console.error('[kcb] stkpush error:', e.message);
-    res.status(502).json({ error: e.message || 'Could not reach the payment gateway. Try again.' });
-  }
-});
-
-/* Client polls this for the live status of an STK request. */
-app.get('/api/pay/kcb/status/:id', requireAuth, (req, res) => {
-  const data = db.load();
-  const p = (data.payments || []).find(x => x.id === req.params.id && x.userId === req.user.id);
-  if (!p) return res.status(404).json({ error: 'Payment not found.' });
-  res.json({ id: p.id, status: p.status, amount: p.amount, resultCode: p.resultCode, resultDesc: p.resultDesc, mpesaReceipt: p.mpesaReceipt, wallet: req.user.wallet });
-});
-
-/* KCB calls this with the final result (success / cancelled / timeout / failed). */
-app.post('/api/pay/kcb/callback', (req, res) => {
-  try {
-    const cb = (((req.body || {}).Body || {}).stkCallback) || {};
-    const merchantId = cb.MerchantRequestID || '';
-    const checkoutId = cb.CheckoutRequestID || '';
-    const code = Number(cb.ResultCode);
-    const desc = cb.ResultDesc || '';
-    const data = db.load();
-    const p = (data.payments || []).find(x =>
-      (merchantId && x.merchantRequestId === merchantId) || (checkoutId && x.checkoutRequestId === checkoutId)
-    );
-    if (!p || p.status === 'success') return res.json({ ResultCode: 0, ResultDesc: 'Accepted' }); // unknown / already handled (idempotent)
-    p.resultCode = Number.isNaN(code) ? null : code;
-    p.resultDesc = desc;
-    p.updatedAt = Date.now();
-    if (code === 0) {
-      const items = (((cb.CallbackMetadata || {}).Item) || []);
-      const get = n => { const it = items.find(i => i.Name === n); return it ? it.Value : undefined; };
-      p.mpesaReceipt = get('MpesaReceiptNumber') || '';
-      const paid = Number(get('Amount')) || p.amount;
-      p.status = 'success';
-      const u = data.users.find(x => x.id === p.userId);
-      if (u) {
-        addTx(u.id, 'deposit', paid, 'M-Pesa deposit via KCB STK push (receipt ' + (p.mpesaReceipt || '—') + ', ref ' + p.reference + ')');
-        data.deposits = data.deposits || [];
-        data.deposits.unshift({ id: db.uid('dep'), userId: u.id, amount: paid, ref: p.mpesaReceipt || p.reference, status: 'approved', at: Date.now(), method: 'kcb_stk' });
-        notify(u.id, 'Deposit of KES ' + paid + ' confirmed via M-Pesa (receipt ' + (p.mpesaReceipt || '—') + '). Your earnings wallet has been credited.', 'success');
+    const s = JSON.parse(fs.readFileSync(vaultFile, 'utf8'));
+    if (!s || !Array.isArray(s.users)) {
+      console.warn('Vault boot-restore: vault-export.json is present but has no users array — skipping.');
+      return;
+    }
+    const st = require('./data/store');
+    const storiesStore = require('./routes/stories').stories || [];
+    let restored = 0, upserted = 0;
+    // Users — UPSERT (ensures the vault version wins after a redeploy).
+    for (const u of s.users) {
+      if (!u || !u.id) continue;
+      const existed = st.users.has(u.id);
+      st.users.set(u.id, u);
+      if (u.email) st.emails.set(String(u.email).toLowerCase().trim(), u.id);
+      if (!existed) restored++; else upserted++;
+    }
+    if (Array.isArray(s.emails)) for (const [e, id] of s.emails) { if (e && id && st.users.has(id)) st.emails.set(String(e).toLowerCase().trim(), id); }
+    const seenM = new Set(st.messages.map(m => m.id));
+    if (Array.isArray(s.messages)) for (const m of s.messages) { if (m && m.id && !seenM.has(m.id)) { st.messages.push(m); seenM.add(m.id); restored++; } }
+    st.messages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    const seenMa = new Set(st.matches.map(m => m.id));
+    if (Array.isArray(s.matches)) for (const m of s.matches) { if (m && m.id && !seenMa.has(m.id)) { st.matches.push(m); seenMa.add(m.id); restored++; } }
+    const seenP = new Set(st.posts.map(p => p.id));
+    if (Array.isArray(s.posts)) for (const p of s.posts) { if (p && p.id && !seenP.has(p.id)) { st.posts.push({ ...p, likes: new Set(p.likes || []), dislikes: new Set(p.dislikes || []), comments: p.comments || [] }); seenP.add(p.id); restored++; } }
+    const seenN = new Set(st.notifications.map(n => n.id));
+    if (Array.isArray(s.notifications)) for (const n of s.notifications) { if (n && n.id && !seenN.has(n.id)) { st.notifications.push({ ...n, readBy: new Set(n.readBy || []) }); seenN.add(n.id); restored++; } }
+    const seenV = new Set(st.profileViews.map(v => v.id));
+    if (Array.isArray(s.profileViews)) for (const v of s.profileViews) { if (v && v.id && !seenV.has(v.id)) { st.profileViews.push(v); seenV.add(v.id); restored++; } }
+    // Payments — UPSERT (newer updatedAt wins).
+    for (const p of (s.payments || [])) {
+      if (!p || !p.id) continue;
+      const ex = st.payments.get(p.id);
+      if (!ex || (p.updatedAt || 0) >= (ex.updatedAt || 0)) { st.payments.set(p.id, p); if (!ex) restored++; }
+      if (p.checkoutId) st.kcbRefIndex.set(p.checkoutId, p.id);
+      if (p.merchantId) st.kcbRefIndex.set(p.merchantId, p.id);
+    }
+    if (Array.isArray(s.chatReplies)) for (const [k, v] of s.chatReplies) { if (k && !st.chatReplies.has(k)) st.chatReplies.set(k, v); }
+    if (Array.isArray(s.hookupChatUnlocks) && st.hookupChatUnlocks) for (const [k, v] of s.hookupChatUnlocks) { if (k && !st.hookupChatUnlocks.has(k)) st.hookupChatUnlocks.set(k, v); }
+    if (s.likes && typeof s.likes === 'object') {
+      for (const [uid, arr] of Object.entries(s.likes)) {
+        if (!Array.isArray(arr)) continue;
+        if (!st.likes.has(uid)) st.likes.set(uid, new Set());
+        const set = st.likes.get(uid); for (const v of arr) set.add(v);
       }
-    } else if (code === 1032) p.status = 'cancelled';   // request cancelled by user
-    else if (code === 1037) p.status = 'timeout';       // DS timeout, user cannot be reached
-    else p.status = 'failed';
-    db.saveNow();
-  } catch (e) {
-    console.error('[kcb] callback error:', e.message);
-  }
-  res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+    }
+    if (Array.isArray(s.stories)) { const seenS = new Set(storiesStore.map(x => x.id)); for (const x of s.stories) { if (x && x.id && !seenS.has(x.id)) { storiesStore.push({ ...x, viewers: new Set(x.viewers || []) }); seenS.add(x.id); } } }
+    console.log(`Vault boot-restore: ${st.users.size} users live (${restored} new + ${upserted} refreshed), ${st.payments.size} payments, ${st.messages.length} messages.`);
+    saveNow();
+  } catch (e) { console.error('Vault boot-restore skipped:', e.message); }
+})();
+
+// Neon safety net: when DATABASE_URL is configured, mirror the full store to
+// Neon every 10 minutes even if nothing else triggered a save, so a crash
+// between debounced saves can never lose more than a few minutes of data.
+// Completely inert when DATABASE_URL is not set.
+if (process.env.DATABASE_URL) {
+  setInterval(() => { try { saveNow(); } catch (_) {} }, 10 * 60 * 1000);
+}
+
+// (Demo accounts + demo posts seeding removed. No fake users are ever created.)
+
+// Self keep-alive: ping our own /health every 5 minutes so the free-tier
+// instance never idles to sleep (and data is never at risk of loss). The URL
+// is the public backend address — set SELF_URL on Render (e.g.
+// https://your-backend.onrender.com); without it this stays disabled.
+const SELF_URL = (process.env.SELF_URL || '').replace(/\/+$/, '');
+if (SELF_URL) {
+  const ping = () => fetch(`${SELF_URL}/health`).catch(() => {});
+  setInterval(ping, 5 * 60 * 1000);
+  setTimeout(ping, 30000);
+}
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: 'Internal server error' });
 });
 
-/* --------------------------------- startup --------------------------------- */
-
-db.load(); // seed on boot
-app.listen(PORT, () => console.log(`Upwork Kenya running on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`🚀 CampusConnect API listening on port ${PORT}`);
+  console.log(`🔐 Admin panel served at: ${ADMIN_PATH}  (keep this path secret)`);
+});

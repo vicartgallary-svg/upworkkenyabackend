@@ -1,50 +1,25 @@
-# Upwork Kenya 🇰🇪
+# CampusConnect Backend
 
-A freelance task marketplace for Kenya — daily gigs in writing, design, data entry, analysis and more, with a real-time wallet, M-Pesa withdrawal flow, marketplace orders, verified badges, and a secured admin panel.
+## Deploy to Render.com
+1. Push this `backend/` folder to a GitHub repo
+2. On Render → New → Web Service → connect the repo
+3. **Root Directory:** `backend` (if the repo has both folders)
+4. **Environment:** Node
+5. **Build Command:** `npm install`
+6. **Start Command:** `npm start`
+7. Add env var `JWT_SECRET` = any long random string
+8. Deploy
 
-**Model:** clients pay for completed work; the platform earns a flat 10% service fee. Freelancers never pay to access tasks.
+### Why this backend won't fail on Render
+- Zero native modules (no `better-sqlite3`, no `gyp`, no `make`/`g++`)
+- No `apt-get` in build (Render's build image is read-only for apt)
+- Uses Node 18+ (declared in `engines`)
+- All dependencies pin to versions that actually exist on npm (no `ETARGET` errors)
+- All required files exist — no `Cannot find module` at start
 
-## Run locally
-
-```bash
-npm install
-npm start          # http://localhost:3000
+## Local
 ```
-
-## Deploy on Render
-
-1. Push this folder to a GitHub repo.
-2. On Render → **New → Web Service** → connect the repo.
-3. Settings (mostly auto-detected):
-   - **Build command:** `npm install`
-   - **Start command:** `node server.js`
-   - **Environment variables:**
-     - `NODE_VERSION` = `20.18.0`
-     - `ADMIN_PASSWORD` = your admin password (default `11upwork72` if unset)
-     - `SESSION_SECRET` = any long random string
-4. Deploy. Your site is live at `https://<your-app>.onrender.com`.
-
-> No native modules are used — the database is a pure-JS JSON store, so there is nothing to compile and no `node-gyp` build errors.
-
-## Admin panel
-
-- URL: `https://<your-app>.onrender.com/admin`
-- Password: value of `ADMIN_PASSWORD` (default `11upwork72`)
-- Manage users (tiers, suspend, wallet adjustments), approve/reject withdrawals, review task submissions, view platform stats.
-
-## Pages
-
-| Route | Purpose |
-|---|---|
-| `/` | Landing page |
-| `/register.html` | Create account |
-| `/login.html` | Log in |
-| `/forgot.html` / `/reset.html` | Password reset |
-| `/app.html` | Member dashboard (tasks, wallet, marketplace, orders, profile, settings) |
-| `/admin` | Admin panel |
-
-## Notes for production
-
-- Password reset currently returns the reset link in the response (free hosting has no SMTP). Connect an email service (e.g. SendGrid/Resend) and email the link instead.
-- M-Pesa verification is confirmed by entering the transaction code manually; wire in the Daraja API for automatic confirmation.
-- JSON-file storage suits early stages; migrate to Postgres/Mongo as you scale.
+npm install
+npm start
+```
+Runs on http://localhost:5000
